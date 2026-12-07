@@ -142,6 +142,7 @@ export function App() {
           <video
             ref={videoRef}
             data-testid="scroll-video"
+            src="/videos/DJI_0232-web.mp4"
             muted
             playsInline
             preload="auto"
@@ -149,10 +150,7 @@ export function App() {
             poster="/videos/DJI_0232-poster.jpg"
             aria-label="Aerial drone footage controlled by scrolling"
             className="h-full w-full object-cover object-center select-none"
-          >
-            <source src="/videos/DJI_0232-hq.mp4" type="video/mp4" />
-            <source src="/Video%20Clips/DJI_0232.MP4" type="video/mp4" />
-          </video>
+          />
 
           {/* Subtle cinematic vignette */}
           <div className="cinema-vignette pointer-events-none absolute inset-0 z-10" />

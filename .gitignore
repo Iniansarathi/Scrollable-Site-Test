@@ -3,11 +3,9 @@ dist/
 *.tsbuildinfo
 .DS_Store
 
-# Local high-bitrate video assets (exceed GitHub's 100 MB file limit)
+# Raw/archival multi-hundred-MB videos (exceed GitHub's 100 MB per-file limit)
 Video Clips/*.mp4
 Video Clips/*.MP4
 optimized/*.mp4
 optimized/*.MP4
-public/videos/*.mp4
-public/videos/*.MP4
 public/videos/*.webm

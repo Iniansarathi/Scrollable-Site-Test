@@ -231,9 +231,39 @@ export function useScrollVideo({
       const mediaErr = video.error;
       const msg = mediaErr
         ? `Unable to load video stream (code ${mediaErr.code}).`
-        : 'Unable to load the local video asset.';
+        : 'Unable to load the video asset.';
       setState((prev) => ({ ...prev, error: msg }));
     };
+
+    // Capture-phase error listener also catches <source> element failures (which do not bubble)
+    let sourceFailures = 0;
+    const handleCaptureError = (ev: Event) => {
+      const target = ev.target;
+      if (target === video) {
+        handleError();
+        return;
+      }
+      if (target instanceof HTMLSourceElement) {
+        sourceFailures += 1;
+        const totalSources = video.querySelectorAll('source').length;
+        if (totalSources > 0 && sourceFailures >= totalSources) {
+          setState((prev) => ({
+            ...prev,
+            error: 'Video stream could not be found or loaded.',
+          }));
+        }
+      }
+    };
+
+    const metadataTimer = window.setTimeout(() => {
+      if (!readyRef.current && video.readyState < 2) {
+        setState((prev) =>
+          prev.error
+            ? prev
+            : { ...prev, error: 'Video loading timed out. Please check your connection and retry.' },
+        );
+      }
+    }, 25000);
 
     video.addEventListener('loadedmetadata', handleLoadedMetadata);
     video.addEventListener('loadeddata', handleLoadedData);
@@ -241,7 +271,7 @@ export function useScrollVideo({
     video.addEventListener('progress', handleProgress);
     video.addEventListener('seeked', handleSeeked);
     video.addEventListener('play', handlePlayAttempt);
-    video.addEventListener('error', handleError);
+    video.addEventListener('error', handleCaptureError, true);
 
     // Handle cached or already-ready video on mount
     if (video.readyState >= 1) {
@@ -266,13 +296,14 @@ export function useScrollVideo({
     window.addEventListener('resize', handleResize, { passive: true });
 
     return () => {
+      window.clearTimeout(metadataTimer);
       video.removeEventListener('loadedmetadata', handleLoadedMetadata);
       video.removeEventListener('loadeddata', handleLoadedData);
       video.removeEventListener('canplay', handleCanPlay);
       video.removeEventListener('progress', handleProgress);
       video.removeEventListener('seeked', handleSeeked);
       video.removeEventListener('play', handlePlayAttempt);
-      video.removeEventListener('error', handleError);
+      video.removeEventListener('error', handleCaptureError, true);
       window.removeEventListener('scroll', handleScroll);
       window.removeEventListener('resize', handleResize);
       if (rafIdRef.current !== null) {
