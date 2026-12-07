@@ -15,8 +15,10 @@ export interface UseScrollVideoOptions {
   onFrameSync: (progress: number, currentTime: number, duration: number) => void;
 }
 
-const SEEK_EPSILON = 0.008; // ~1/4 of a 29.97fps frame
-const SEEK_WATCHDOG_MS = 110;
+const SEEK_EPSILON = 0.006; // ~1/5 of a 29.97fps frame
+const GLIDE_EPSILON = 0.002; // Snap and sleep once within 2ms of target
+const GLIDE_SPEED = 20; // Responsive exponential damping (~150ms settle) to smooth mouse-wheel notches
+const SEEK_WATCHDOG_MS = 45; // Matches 12ms average seek latency on g=4 RAM Blob
 const END_FRAME_OFFSET = 0.034; // Stay inside the final decoded frame PTS to prevent EOF black frame
 
 function clamp(value: number, min: number, max: number): number {
@@ -38,10 +40,13 @@ export function useScrollVideo({
   });
   const [reloadNonce, setReloadNonce] = useState(0);
 
-  const progressRef = useRef(0);
+  const targetProgressRef = useRef(0);
+  const renderedProgressRef = useRef(0);
   const targetTimeRef = useRef(0);
+  const renderedTimeRef = useRef(0);
   const durationRef = useRef(0);
   const rafIdRef = useRef<number | null>(null);
+  const lastFrameAtRef = useRef<number | null>(null);
   const lastSeekAtRef = useRef(0);
   const readyRef = useRef(false);
   const initializedRef = useRef(false);
@@ -61,48 +66,84 @@ export function useScrollVideo({
     const safeEnd = dur > END_FRAME_OFFSET * 2 ? dur - END_FRAME_OFFSET : dur;
     const targetTime = dur > 0 ? clamp(progress * safeEnd, 0, safeEnd) : 0;
 
-    progressRef.current = progress;
+    targetProgressRef.current = progress;
     targetTimeRef.current = targetTime;
     return { progress, targetTime };
   }, [scrollContainerRef]);
 
-  const runFrame = useCallback(() => {
-    rafIdRef.current = null;
-    const video = videoRef.current;
-    const duration = durationRef.current;
+  const scheduleFrameRef = useRef<() => void>(() => {});
 
-    onFrameSyncRef.current(progressRef.current, targetTimeRef.current, duration);
+  const runFrame = useCallback(
+    (now: number) => {
+      rafIdRef.current = null;
+      const video = videoRef.current;
+      const duration = durationRef.current;
 
-    if (!video || !readyRef.current || duration <= 0) return;
+      const prevTime = lastFrameAtRef.current ?? now;
+      const dt = clamp((now - prevTime) / 1000, 0.001, 0.05);
+      lastFrameAtRef.current = now;
 
-    // Enforce paused state so the video never plays independently of scroll
-    if (!video.paused) {
-      video.pause();
-    }
+      const targetTime = targetTimeRef.current;
+      const targetProgress = targetProgressRef.current;
+      const timeGap = targetTime - renderedTimeRef.current;
+      const progressGap = targetProgress - renderedProgressRef.current;
 
-    const target = targetTimeRef.current;
-    const diff = Math.abs(video.currentTime - target);
-    const atBoundary =
-      (target === 0 && video.currentTime > 0.001) ||
-      (progressRef.current >= 0.999 && diff > 0.004);
+      let needsMoreFrames = false;
+      if (Math.abs(timeGap) > GLIDE_EPSILON || Math.abs(progressGap) > 0.0002) {
+        const alpha = 1 - Math.exp(-GLIDE_SPEED * dt);
+        renderedTimeRef.current += timeGap * alpha;
+        renderedProgressRef.current += progressGap * alpha;
+        needsMoreFrames = true;
+      } else {
+        renderedTimeRef.current = targetTime;
+        renderedProgressRef.current = targetProgress;
+        lastFrameAtRef.current = null;
+      }
 
-    if (diff > SEEK_EPSILON || atBoundary) {
-      const now = performance.now();
-      if (!video.seeking || now - lastSeekAtRef.current > SEEK_WATCHDOG_MS) {
-        lastSeekAtRef.current = now;
-        try {
-          video.currentTime = target;
-        } catch {
-          // Ignore transient InvalidStateError if media state shifts
+      onFrameSyncRef.current(
+        renderedProgressRef.current,
+        renderedTimeRef.current,
+        duration,
+      );
+
+      if (video && readyRef.current && duration > 0) {
+        // Enforce paused state so the video never plays independently of scroll
+        if (!video.paused) {
+          video.pause();
+        }
+
+        const desired = renderedTimeRef.current;
+        const diff = Math.abs(video.currentTime - desired);
+        const atBoundary =
+          (desired === 0 && video.currentTime > 0.001) ||
+          (renderedProgressRef.current >= 0.999 && diff > 0.004);
+
+        if (diff > SEEK_EPSILON || atBoundary) {
+          if (!video.seeking || now - lastSeekAtRef.current > SEEK_WATCHDOG_MS) {
+            lastSeekAtRef.current = now;
+            try {
+              video.currentTime = desired;
+            } catch {
+              // Ignore transient InvalidStateError if media state shifts
+            }
+          } else {
+            needsMoreFrames = true;
+          }
         }
       }
-    }
-  }, [videoRef]);
+
+      if (needsMoreFrames) {
+        scheduleFrameRef.current();
+      }
+    },
+    [videoRef],
+  );
 
   const scheduleFrame = useCallback(() => {
     if (rafIdRef.current !== null) return;
     rafIdRef.current = window.requestAnimationFrame(runFrame);
   }, [runFrame]);
+  scheduleFrameRef.current = scheduleFrame;
 
   // Lock page scrolling until metadata + first frame are ready
   useEffect(() => {
@@ -123,6 +164,7 @@ export function useScrollVideo({
   const retryLoad = useCallback(() => {
     readyRef.current = false;
     initializedRef.current = false;
+    lastFrameAtRef.current = null;
     setState({
       isMetadataReady: false,
       isVideoReady: false,
@@ -170,7 +212,9 @@ export function useScrollVideo({
       durationRef.current = dur;
       readyRef.current = true;
       video.pause();
-      computeScrollTarget();
+      const { progress, targetTime } = computeScrollTarget();
+      renderedProgressRef.current = progress;
+      renderedTimeRef.current = targetTime;
       scheduleFrame();
       setState((prev) => ({
         ...prev,
@@ -197,7 +241,7 @@ export function useScrollVideo({
 
     const handleSeeked = () => {
       if (!readyRef.current) return;
-      const diff = Math.abs(video.currentTime - targetTimeRef.current);
+      const diff = Math.abs(video.currentTime - renderedTimeRef.current);
       if (diff > SEEK_EPSILON) {
         scheduleFrame();
       }
@@ -223,7 +267,7 @@ export function useScrollVideo({
     video.addEventListener('play', handlePlayAttempt);
     video.addEventListener('error', handleError);
 
-    // Preload the entire MP4 into an in-memory Blob URL so scroll-scrubbing runs
+    // Preload the compact MP4 into an in-memory Blob URL so scroll-scrubbing runs
     // purely from RAM (0ms network latency) with real byte-level progress.
     const preloadIntoMemory = async () => {
       try {
@@ -289,7 +333,9 @@ export function useScrollVideo({
     };
 
     const handleResize = () => {
-      computeScrollTarget();
+      const { progress, targetTime } = computeScrollTarget();
+      renderedProgressRef.current = progress;
+      renderedTimeRef.current = targetTime;
       scheduleFrame();
     };
 

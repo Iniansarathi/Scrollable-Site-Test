@@ -4,7 +4,7 @@ A premium, scroll-driven cinematic web experience powered by HTML5 Video API, `r
 
 ## Video Architecture
 
-- **`public/videos/DJI_0232-web.mp4`** (`2560×1440` QHD, `libx264`, `-crf 20`, `-maxrate 10M`, `-g 15`, `-bf 0`, `+faststart`, `85 MiB`): Streams from Vercel's regional Edge CDN into an in-memory `Blob` URL with real byte-level download progress (`0%–100%`), eliminating remote HTTP Range latency during forward and reverse scroll-scrubbing while preserving crisp QHD detail.
+- **`public/videos/DJI_0232-web.mp4`** (`1920×1080`, `libx264 -preset slow`, `-crf 20`, `-maxrate 5.6M`, `-g 4`, `-bf 0`, `+faststart`, `~48 MB`): Streams from Vercel's regional Edge CDN into an in-memory `Blob` URL with real byte-level download progress (`0%–100%`), giving `~12 ms` in-RAM seeking paired with smooth `rAF` scroll-glide interpolation.
 - **`public/videos/DJI_0232-poster.jpg`:** Initial Frame 0 poster.
 
 ## Running Locally
