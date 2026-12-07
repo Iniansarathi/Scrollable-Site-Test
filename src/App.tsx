@@ -229,7 +229,7 @@ export function App() {
         ref={scrollContainerRef}
         data-testid="scroll-stage"
         className="relative w-full"
-        style={{ height: 'clamp(6800px, 1000dvh, 10800px)' }}
+        style={{ height: 'clamp(4200px, 650dvh, 7200px)' }}
       >
         <section
           aria-label="Scroll-controlled cinematic aerial film"

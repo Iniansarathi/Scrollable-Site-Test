@@ -17,10 +17,14 @@ export interface UseWebCodecsScrollOptions {
   onFrameSync: (progress: number, currentTime: number, duration: number) => void;
 }
 
-const INITIAL_HEADER_BYTES = 524_288; // 512 KB covers ftyp + moov (+faststart) + GOP 0
-const MAX_CACHED_FRAMES = 105; // ~3.5 GOPs (~1s each) in GPU VideoFrame cache
-const GLIDE_SPEED = 22; // Responsive damping (~130ms settle) to smooth wheel notches
-const GLIDE_EPSILON = 0.0018;
+const INITIAL_HEADER_BYTES = 2_097_152; // 2 MB covers ftyp + moov + GOPs 0..2 in 1 round-trip
+const GLIDE_SPEED = 28; // Snappy damping (~150ms settle) for mouse-wheel flow without drift
+const GLIDE_EPSILON = 0.003;
+
+function getMaxCachedFrames(): number {
+  if (typeof window === 'undefined') return 48;
+  return window.innerWidth < 1024 ? 28 : 56; // Bounded GPU ImageBitmap cache for 4K frames
+}
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
@@ -206,11 +210,12 @@ export function useWebCodecsScroll({
     };
 
     const evictDistantFrames = (anchorIdx: number) => {
-      if (frameCache.size <= MAX_CACHED_FRAMES || !mp4Index) return;
+      const maxFrames = getMaxCachedFrames();
+      if (frameCache.size <= maxFrames || !mp4Index) return;
       const entries = Array.from(frameCache.keys()).sort(
         (a, b) => Math.abs(b - anchorIdx) - Math.abs(a - anchorIdx),
       );
-      while (frameCache.size > MAX_CACHED_FRAMES && entries.length > 0) {
+      while (frameCache.size > maxFrames && entries.length > 0) {
         const evictIdx = entries.shift()!;
         const frame = frameCache.get(evictIdx);
         if (frame) {
