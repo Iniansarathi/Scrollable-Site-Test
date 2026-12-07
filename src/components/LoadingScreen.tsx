@@ -53,7 +53,13 @@ export const LoadingScreen: React.FC<LoadingScreenProps> = ({
             </div>
 
             <div className="mt-4 flex w-full items-center justify-between font-mono-tech text-[11px] tracking-[0.22em] text-[#f3f1ec]/55 uppercase">
-              <span>{isMetadataReady ? 'DECODING FIRST FRAME' : 'LOADING METADATA'}</span>
+              <span>
+                {isMetadataReady
+                  ? 'DECODING FIRST FRAME'
+                  : bufferedPercent !== null
+                    ? 'BUFFERING STREAM'
+                    : 'LOADING STREAM'}
+              </span>
               <span data-testid="loading-percent">
                 {bufferedPercent !== null ? `${bufferedPercent}%` : '···'}
               </span>

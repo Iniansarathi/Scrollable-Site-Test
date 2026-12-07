@@ -11,6 +11,7 @@ export interface ScrollVideoState {
 export interface UseScrollVideoOptions {
   scrollContainerRef: React.RefObject<HTMLDivElement | null>;
   videoRef: React.RefObject<HTMLVideoElement | null>;
+  videoUrl: string;
   onFrameSync: (progress: number, currentTime: number, duration: number) => void;
 }
 
@@ -25,6 +26,7 @@ function clamp(value: number, min: number, max: number): number {
 export function useScrollVideo({
   scrollContainerRef,
   videoRef,
+  videoUrl,
   onFrameSync,
 }: UseScrollVideoOptions) {
   const [state, setState] = useState<ScrollVideoState>({
@@ -34,6 +36,7 @@ export function useScrollVideo({
     duration: 0,
     error: null,
   });
+  const [reloadNonce, setReloadNonce] = useState(0);
 
   const progressRef = useRef(0);
   const targetTimeRef = useRef(0);
@@ -118,8 +121,6 @@ export function useScrollVideo({
   }, [state.isVideoReady]);
 
   const retryLoad = useCallback(() => {
-    const video = videoRef.current;
-    if (!video) return;
     readyRef.current = false;
     initializedRef.current = false;
     setState({
@@ -129,24 +130,16 @@ export function useScrollVideo({
       duration: 0,
       error: null,
     });
-    video.load();
-  }, [videoRef]);
+    setReloadNonce((n) => n + 1);
+  }, []);
 
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
 
-    const readBufferedPercent = (dur: number): number | null => {
-      if (!dur || !Number.isFinite(dur) || dur <= 0 || video.buffered.length === 0) {
-        return null;
-      }
-      let bufferedSec = 0;
-      for (let i = 0; i < video.buffered.length; i++) {
-        bufferedSec += video.buffered.end(i) - video.buffered.start(i);
-      }
-      const pct = Math.round((bufferedSec / dur) * 100);
-      return clamp(pct, 0, 100);
-    };
+    let cancelled = false;
+    let objectUrl: string | null = null;
+    const abortController = new AbortController();
 
     const syncInitialMetadata = () => {
       const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
@@ -166,7 +159,6 @@ export function useScrollVideo({
               ...prev,
               isMetadataReady: true,
               duration: dur,
-              bufferedPercent: readBufferedPercent(dur) ?? prev.bufferedPercent,
             },
       );
     };
@@ -185,7 +177,6 @@ export function useScrollVideo({
         isMetadataReady: true,
         isVideoReady: true,
         duration: dur,
-        bufferedPercent: readBufferedPercent(dur) ?? prev.bufferedPercent,
         error: null,
       }));
     };
@@ -204,17 +195,6 @@ export function useScrollVideo({
       markReadyIfPainted();
     };
 
-    const handleProgress = () => {
-      const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : durationRef.current;
-      if (dur <= 0) return;
-      const pct = readBufferedPercent(dur);
-      if (pct !== null) {
-        setState((prev) =>
-          prev.bufferedPercent === pct ? prev : { ...prev, bufferedPercent: pct },
-        );
-      }
-    };
-
     const handleSeeked = () => {
       if (!readyRef.current) return;
       const diff = Math.abs(video.currentTime - targetTimeRef.current);
@@ -228,6 +208,7 @@ export function useScrollVideo({
     };
 
     const handleError = () => {
+      if (cancelled) return;
       const mediaErr = video.error;
       const msg = mediaErr
         ? `Unable to load video stream (code ${mediaErr.code}).`
@@ -235,51 +216,71 @@ export function useScrollVideo({
       setState((prev) => ({ ...prev, error: msg }));
     };
 
-    // Capture-phase error listener also catches <source> element failures (which do not bubble)
-    let sourceFailures = 0;
-    const handleCaptureError = (ev: Event) => {
-      const target = ev.target;
-      if (target === video) {
-        handleError();
-        return;
-      }
-      if (target instanceof HTMLSourceElement) {
-        sourceFailures += 1;
-        const totalSources = video.querySelectorAll('source').length;
-        if (totalSources > 0 && sourceFailures >= totalSources) {
-          setState((prev) => ({
-            ...prev,
-            error: 'Video stream could not be found or loaded.',
-          }));
-        }
-      }
-    };
-
-    const metadataTimer = window.setTimeout(() => {
-      if (!readyRef.current && video.readyState < 2) {
-        setState((prev) =>
-          prev.error
-            ? prev
-            : { ...prev, error: 'Video loading timed out. Please check your connection and retry.' },
-        );
-      }
-    }, 35000);
-
     video.addEventListener('loadedmetadata', handleLoadedMetadata);
     video.addEventListener('loadeddata', handleLoadedData);
     video.addEventListener('canplay', handleCanPlay);
-    video.addEventListener('progress', handleProgress);
     video.addEventListener('seeked', handleSeeked);
     video.addEventListener('play', handlePlayAttempt);
-    video.addEventListener('error', handleCaptureError, true);
+    video.addEventListener('error', handleError);
 
-    // Handle cached or already-ready video on mount
-    if (video.readyState >= 1) {
-      syncInitialMetadata();
-    }
-    if (video.readyState >= 2) {
-      markReadyIfPainted();
-    }
+    // Preload the entire MP4 into an in-memory Blob URL so scroll-scrubbing runs
+    // purely from RAM (0ms network latency) with real byte-level progress.
+    const preloadIntoMemory = async () => {
+      try {
+        const res = await fetch(videoUrl, { signal: abortController.signal });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status} loading video asset.`);
+        }
+        const contentType = res.headers.get('content-type') || '';
+        if (contentType.includes('text/html')) {
+          throw new Error('Unexpected HTML response instead of MP4 video stream.');
+        }
+
+        const contentLengthHeader = res.headers.get('content-length');
+        const totalBytes = contentLengthHeader ? parseInt(contentLengthHeader, 10) : 0;
+
+        let blob: Blob;
+        if (res.body && totalBytes > 0) {
+          const reader = res.body.getReader();
+          const chunks: Uint8Array<ArrayBuffer>[] = [];
+          let receivedBytes = 0;
+          let lastReportedPct = -1;
+
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (cancelled) {
+              await reader.cancel();
+              return;
+            }
+            if (value) {
+              chunks.push(new Uint8Array(value));
+              receivedBytes += value.byteLength;
+              const pct = clamp(Math.round((receivedBytes / totalBytes) * 100), 0, 100);
+              if (pct !== lastReportedPct) {
+                lastReportedPct = pct;
+                setState((prev) => ({ ...prev, bufferedPercent: pct }));
+              }
+            }
+          }
+          blob = new Blob(chunks, { type: 'video/mp4' });
+        } else {
+          blob = await res.blob();
+          if (cancelled) return;
+        }
+
+        if (cancelled) return;
+        objectUrl = URL.createObjectURL(blob);
+        video.src = objectUrl;
+        video.load();
+      } catch (err) {
+        if (cancelled || abortController.signal.aborted) return;
+        const message = err instanceof Error ? err.message : 'Unable to fetch video stream.';
+        setState((prev) => ({ ...prev, error: message }));
+      }
+    };
+
+    void preloadIntoMemory();
 
     const handleScroll = () => {
       if (!readyRef.current) return;
@@ -296,22 +297,25 @@ export function useScrollVideo({
     window.addEventListener('resize', handleResize, { passive: true });
 
     return () => {
-      window.clearTimeout(metadataTimer);
+      cancelled = true;
+      abortController.abort();
       video.removeEventListener('loadedmetadata', handleLoadedMetadata);
       video.removeEventListener('loadeddata', handleLoadedData);
       video.removeEventListener('canplay', handleCanPlay);
-      video.removeEventListener('progress', handleProgress);
       video.removeEventListener('seeked', handleSeeked);
       video.removeEventListener('play', handlePlayAttempt);
-      video.removeEventListener('error', handleCaptureError, true);
+      video.removeEventListener('error', handleError);
       window.removeEventListener('scroll', handleScroll);
       window.removeEventListener('resize', handleResize);
       if (rafIdRef.current !== null) {
         window.cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = null;
       }
+      if (objectUrl) {
+        URL.revokeObjectURL(objectUrl);
+      }
     };
-  }, [computeScrollTarget, scheduleFrame, videoRef]);
+  }, [computeScrollTarget, reloadNonce, scheduleFrame, videoRef, videoUrl]);
 
   return { ...state, retryLoad };
 }

@@ -25,7 +25,7 @@ function formatTime(seconds: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${tenths}`;
 }
 
-const VIDEO_SRC = import.meta.env.VITE_VIDEO_URL?.trim() || '/videos/DJI_0232-hq.mp4';
+const VIDEO_SRC = '/videos/DJI_0232-web.mp4';
 
 export function App() {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
@@ -112,6 +112,7 @@ export function App() {
     useScrollVideo({
       scrollContainerRef,
       videoRef,
+      videoUrl: VIDEO_SRC,
       onFrameSync: handleFrameSync,
     });
 
@@ -144,7 +145,6 @@ export function App() {
           <video
             ref={videoRef}
             data-testid="scroll-video"
-            src={VIDEO_SRC}
             muted
             playsInline
             preload="auto"

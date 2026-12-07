@@ -5,11 +5,10 @@ dist/
 .env
 .env.local
 
-# Large video binaries (hosted in Vercel Blob via VITE_VIDEO_URL; exceeded GitHub 100 MB limit)
+# Oversized raw/local archival clips (exceed GitHub limits)
 Video Clips/*.mp4
 Video Clips/*.MP4
 optimized/*.mp4
 optimized/*.MP4
-public/videos/*.mp4
-public/videos/*.MP4
+public/videos/*-hq.mp4
 public/videos/*.webm
