@@ -263,7 +263,7 @@ export function useScrollVideo({
             : { ...prev, error: 'Video loading timed out. Please check your connection and retry.' },
         );
       }
-    }, 25000);
+    }, 35000);
 
     video.addEventListener('loadedmetadata', handleLoadedMetadata);
     video.addEventListener('loadeddata', handleLoadedData);

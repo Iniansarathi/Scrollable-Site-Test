@@ -2,11 +2,11 @@
 
 A premium, scroll-driven cinematic web experience powered by HTML5 Video API, `requestAnimationFrame`, and React + Vite + TypeScript + Tailwind CSS.
 
-## Video Assets
+## Video Hosting & Assets
 
-- **`public/videos/DJI_0232-web.mp4`** — Deployment-ready `1920×1080` `libx264` MP4 (`~80 MB`, `-g 6`, `-bf 0`, `+faststart`, full `70.53s` timeline) included directly in the repository for GitHub + Vercel static CDN streaming with HTTP Range support.
-- **`public/videos/DJI_0232-poster.jpg`** — Initial Frame 0 poster.
-- **`Video Clips/DJI_0232.MP4`** — Original untouched 4K drone asset (ignored in Git due to GitHub's 100 MB limit).
+- **Production (Vercel):** Set `VITE_VIDEO_URL` in Vercel **Environment Variables** to your public Vercel Blob URL for `DJI_0232-hq.mp4` (`2560×1440`, `libx264`, `-crf 17`, `-g 2`, `-bf 0`, `+faststart`).
+- **Local Development / Preview:** Automatically falls back to `/videos/DJI_0232-hq.mp4`, served from `optimized/DJI_0232-hq.mp4` with HTTP `206` Range support via [vite.config.ts](vite.config.ts).
+- **`public/videos/DJI_0232-poster.jpg`:** Initial Frame 0 poster committed in Git.
 
 ## Running Locally
 

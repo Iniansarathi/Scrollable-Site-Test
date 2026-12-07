@@ -2,10 +2,14 @@ node_modules/
 dist/
 *.tsbuildinfo
 .DS_Store
+.env
+.env.local
 
-# Raw/archival multi-hundred-MB videos (exceed GitHub's 100 MB per-file limit)
+# Large video binaries (hosted in Vercel Blob via VITE_VIDEO_URL; exceeded GitHub 100 MB limit)
 Video Clips/*.mp4
 Video Clips/*.MP4
 optimized/*.mp4
 optimized/*.MP4
+public/videos/*.mp4
+public/videos/*.MP4
 public/videos/*.webm
