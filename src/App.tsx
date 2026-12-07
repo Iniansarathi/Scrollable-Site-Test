@@ -1,4 +1,4 @@
-import { useCallback, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { CinemaHud } from './components/CinemaHud';
 import { ClosingOverlay } from './components/ClosingOverlay';
 import { HeroOverlay } from './components/HeroOverlay';
@@ -11,6 +11,7 @@ import {
   STORY_CHAPTERS,
 } from './config/story';
 import { useScrollVideo } from './hooks/useScrollVideo';
+import { isWebCodecsSupported, useWebCodecsScroll } from './hooks/useWebCodecsScroll';
 
 function smoothstep(edge0: number, edge1: number, x: number): number {
   const t = Math.min(1, Math.max(0, (x - edge0) / (edge1 - edge0)));
@@ -27,9 +28,102 @@ function formatTime(seconds: number): string {
 
 const VIDEO_SRC = '/videos/DJI_0232-web.mp4';
 
+interface StageCallbacks {
+  scrollContainerRef: React.RefObject<HTMLDivElement | null>;
+  onFrameSync: (progress: number, currentTime: number, duration: number) => void;
+  onStatusChange: (status: {
+    isMetadataReady: boolean;
+    isVideoReady: boolean;
+    bufferedPercent: number | null;
+    error: string | null;
+    retryLoad: () => void;
+  }) => void;
+  onUnsupported: () => void;
+}
+
+function WebCodecsCanvasStage({
+  scrollContainerRef,
+  onFrameSync,
+  onStatusChange,
+  onUnsupported,
+}: StageCallbacks) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const {
+    isSupported,
+    isMetadataReady,
+    isVideoReady,
+    bufferedPercent,
+    error,
+    retryLoad,
+  } = useWebCodecsScroll({
+    scrollContainerRef,
+    canvasRef,
+    videoUrl: VIDEO_SRC,
+    onFrameSync,
+  });
+
+  useEffect(() => {
+    if (!isSupported) {
+      onUnsupported();
+      return;
+    }
+    onStatusChange({ isMetadataReady, isVideoReady, bufferedPercent, error, retryLoad });
+  }, [
+    bufferedPercent,
+    error,
+    isMetadataReady,
+    isSupported,
+    isVideoReady,
+    onStatusChange,
+    onUnsupported,
+    retryLoad,
+  ]);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      data-testid="scroll-canvas"
+      aria-label="Aerial drone footage controlled by scrolling"
+      className="block h-full w-full select-none"
+    />
+  );
+}
+
+function VideoFallbackStage({
+  scrollContainerRef,
+  onFrameSync,
+  onStatusChange,
+}: Omit<StageCallbacks, 'onUnsupported'>) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const { isMetadataReady, isVideoReady, bufferedPercent, error, retryLoad } =
+    useScrollVideo({
+      scrollContainerRef,
+      videoRef,
+      videoUrl: VIDEO_SRC,
+      onFrameSync,
+    });
+
+  useEffect(() => {
+    onStatusChange({ isMetadataReady, isVideoReady, bufferedPercent, error, retryLoad });
+  }, [bufferedPercent, error, isMetadataReady, isVideoReady, onStatusChange, retryLoad]);
+
+  return (
+    <video
+      ref={videoRef}
+      data-testid="scroll-video"
+      muted
+      playsInline
+      preload="auto"
+      disablePictureInPicture
+      poster="/videos/DJI_0232-poster.jpg"
+      aria-label="Aerial drone footage controlled by scrolling"
+      className="h-full w-full object-cover object-center select-none"
+    />
+  );
+}
+
 export function App() {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
   const heroRef = useRef<HTMLDivElement | null>(null);
   const heroScrimRef = useRef<HTMLDivElement | null>(null);
   const closingRef = useRef<HTMLDivElement | null>(null);
@@ -39,9 +133,17 @@ export function App() {
   const timecodeRef = useRef<HTMLSpanElement | null>(null);
   const percentRef = useRef<HTMLSpanElement | null>(null);
 
+  const [useFallbackVideo, setUseFallbackVideo] = useState(() => !isWebCodecsSupported());
+  const [loadStatus, setLoadStatus] = useState({
+    isMetadataReady: false,
+    isVideoReady: false,
+    bufferedPercent: null as number | null,
+    error: null as string | null,
+    retryLoad: () => {},
+  });
+
   const handleFrameSync = useCallback(
     (progress: number, currentTime: number, duration: number) => {
-      // 1. Hero fade-out & subtle upward drift (0 -> HERO_FADEOUT_END)
       if (heroRef.current) {
         const heroOpacity = 1 - smoothstep(0, HERO_FADEOUT_END, progress);
         const heroLift = (1 - heroOpacity) * -28;
@@ -54,7 +156,6 @@ export function App() {
         heroScrimRef.current.style.opacity = scrimOpacity.toFixed(4);
       }
 
-      // 2. Storytelling chapter overlays choreographed to the aerial footage
       for (let i = 0; i < STORY_CHAPTERS.length; i++) {
         const el = chapterRefs.current[i];
         if (!el) continue;
@@ -80,7 +181,6 @@ export function App() {
         el.style.transform = `translate3d(0, ${shiftY.toFixed(2)}px, 0)`;
       }
 
-      // 3. Minimal HUD progress hairline & timecode (visible between hero and closing)
       if (hudRef.current) {
         const hudIn = smoothstep(0.05, 0.1, progress);
         const hudOut = 1 - smoothstep(0.89, 0.94, progress);
@@ -96,7 +196,6 @@ export function App() {
         percentRef.current.textContent = `${Math.round(progress * 100)}%`;
       }
 
-      // 4. Closing sequence reveal near final frame
       if (closingRef.current) {
         const closingOpacity = smoothstep(CLOSING_FADEIN_START, CLOSING_FULL_AT, progress);
         const closingShift = (1 - closingOpacity) * 18;
@@ -108,13 +207,9 @@ export function App() {
     [],
   );
 
-  const { isMetadataReady, isVideoReady, bufferedPercent, error, retryLoad } =
-    useScrollVideo({
-      scrollContainerRef,
-      videoRef,
-      videoUrl: VIDEO_SRC,
-      onFrameSync: handleFrameSync,
-    });
+  const handleUnsupported = useCallback(() => {
+    setUseFallbackVideo(true);
+  }, []);
 
   const handleReplay = useCallback(() => {
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -123,14 +218,13 @@ export function App() {
   return (
     <main className="relative bg-[#050608] text-[#f3f1ec]">
       <LoadingScreen
-        isReady={isVideoReady}
-        isMetadataReady={isMetadataReady}
-        bufferedPercent={bufferedPercent}
-        error={error}
-        onRetry={retryLoad}
+        isReady={loadStatus.isVideoReady}
+        isMetadataReady={loadStatus.isMetadataReady}
+        bufferedPercent={loadStatus.bufferedPercent}
+        error={loadStatus.error}
+        onRetry={loadStatus.retryLoad}
       />
 
-      {/* Full-timeline scrollable stage mapped 1:1 to video duration */}
       <div
         ref={scrollContainerRef}
         data-testid="scroll-stage"
@@ -141,23 +235,23 @@ export function App() {
           aria-label="Scroll-controlled cinematic aerial film"
           className="sticky top-0 flex h-[100dvh] w-full items-center justify-center overflow-hidden bg-[#050608]"
         >
-          {/* Edge-to-edge full-bleed viewport video canvas */}
-          <video
-            ref={videoRef}
-            data-testid="scroll-video"
-            muted
-            playsInline
-            preload="auto"
-            disablePictureInPicture
-            poster="/videos/DJI_0232-poster.jpg"
-            aria-label="Aerial drone footage controlled by scrolling"
-            className="h-full w-full object-cover object-center select-none"
-          />
+          {useFallbackVideo ? (
+            <VideoFallbackStage
+              scrollContainerRef={scrollContainerRef}
+              onFrameSync={handleFrameSync}
+              onStatusChange={setLoadStatus}
+            />
+          ) : (
+            <WebCodecsCanvasStage
+              scrollContainerRef={scrollContainerRef}
+              onFrameSync={handleFrameSync}
+              onStatusChange={setLoadStatus}
+              onUnsupported={handleUnsupported}
+            />
+          )}
 
-          {/* Subtle cinematic vignette */}
           <div className="cinema-vignette pointer-events-none absolute inset-0 z-10" />
 
-          {/* Additional soft readability scrim active on initial Hero frame */}
           <div
             ref={heroScrimRef}
             className="pointer-events-none absolute inset-0 z-15 bg-gradient-to-b from-[#050608]/55 via-[#050608]/25 to-[#050608]/65"
