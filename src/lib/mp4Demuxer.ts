@@ -34,12 +34,123 @@ export interface ParsedMp4Index {
   frameToGop: Int32Array;
 }
 
+export interface MoovLocation {
+  ftypEnd: number;
+  moovOffset: number;
+  moovSize: number;
+  totalBytes: number;
+}
+
 /**
- * Parses the `moov` header from an initial byte chunk of a `+faststart` MP4
+ * Replaces top-level `udta` box tags inside a `moov` atom with `free` in memory
+ * so `mp4box` cleanly skips QuickTime metadata atoms (such as DJI `©xyz`) without
+ * shifting any `stco`/`co64` sample byte offsets.
+ */
+function maskUdtaInBuffer(bytes: Uint8Array): void {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let pos = 0;
+
+  while (pos + 8 <= bytes.byteLength) {
+    let boxSize = view.getUint32(pos, false);
+    const type = String.fromCharCode(
+      bytes[pos + 4],
+      bytes[pos + 5],
+      bytes[pos + 6],
+      bytes[pos + 7],
+    );
+    let headerLen = 8;
+    if (boxSize === 1 && pos + 16 <= bytes.byteLength) {
+      boxSize = Number(view.getBigUint64(pos + 8, false));
+      headerLen = 16;
+    } else if (boxSize === 0) {
+      boxSize = bytes.byteLength - pos;
+    }
+    if (boxSize < 8) break;
+
+    if (type === 'moov') {
+      let inner = pos + headerLen;
+      const moovEnd = Math.min(bytes.byteLength, pos + boxSize);
+      while (inner + 8 <= moovEnd) {
+        let subSize = view.getUint32(inner, false);
+        const subType = String.fromCharCode(
+          bytes[inner + 4],
+          bytes[inner + 5],
+          bytes[inner + 6],
+          bytes[inner + 7],
+        );
+        if (subSize === 1 && inner + 16 <= moovEnd) {
+          subSize = Number(view.getBigUint64(inner + 8, false));
+        } else if (subSize === 0) {
+          subSize = moovEnd - inner;
+        }
+        if (subSize < 8) break;
+        if (subType === 'udta') {
+          // Overwrite 'udta' -> 'free'
+          bytes[inner + 4] = 0x66;
+          bytes[inner + 5] = 0x72;
+          bytes[inner + 6] = 0x65;
+          bytes[inner + 7] = 0x65;
+        }
+        inner += subSize;
+      }
+      break;
+    }
+    pos += boxSize;
+  }
+}
+
+/**
+ * Walks top-level MP4 boxes via small HTTP Range requests when `moov` is stored
+ * after `mdat` (non-faststart camera MP4s such as raw DJI 4K clips).
+ */
+export async function findMoovLocation(
+  headBytes: Uint8Array,
+  totalBytes: number,
+  fetchRange: (start: number, endInclusive: number) => Promise<Uint8Array>,
+): Promise<MoovLocation | null> {
+  if (totalBytes <= 16) return null;
+  let pos = 0;
+  let ftypEnd = 0;
+
+  for (let hops = 0; hops < 24 && pos + 8 <= totalBytes; hops++) {
+    let header: Uint8Array;
+    if (pos + 16 <= headBytes.byteLength) {
+      header = headBytes.subarray(pos, pos + 16);
+    } else {
+      const end = Math.min(totalBytes - 1, pos + 15);
+      header = await fetchRange(pos, end);
+    }
+    if (header.byteLength < 8) break;
+
+    const view = new DataView(header.buffer, header.byteOffset, header.byteLength);
+    let boxSize = view.getUint32(0, false);
+    const type = String.fromCharCode(header[4], header[5], header[6], header[7]);
+    if (boxSize === 1 && header.byteLength >= 16) {
+      boxSize = Number(view.getBigUint64(8, false));
+    } else if (boxSize === 0) {
+      boxSize = totalBytes - pos;
+    }
+    if (boxSize < 8) break;
+
+    if (type === 'ftyp') {
+      ftypEnd = pos + boxSize;
+    } else if (type === 'moov') {
+      return { ftypEnd: Math.max(ftypEnd, 28), moovOffset: pos, moovSize: boxSize, totalBytes };
+    }
+    pos += boxSize;
+  }
+  return null;
+}
+
+/**
+ * Parses the `moov` header from an initial byte chunk (or concatenated `ftyp` + `moov`)
  * using `mp4box` and builds sample + GOP byte-range tables for WebCodecs.
  */
 export function parseMp4Header(initialChunk: ArrayBuffer): Promise<ParsedMp4Index> {
   return new Promise((resolve, reject) => {
+    const cleanBuf = initialChunk.slice(0);
+    maskUdtaInBuffer(new Uint8Array(cleanBuf));
+
     const mp4 = createFile();
     let settled = false;
 
@@ -147,7 +258,7 @@ export function parseMp4Header(initialChunk: ArrayBuffer): Promise<ParsedMp4Inde
       }
     };
 
-    const buf = MP4BoxBuffer.fromArrayBuffer(initialChunk.slice(0), 0);
+    const buf = MP4BoxBuffer.fromArrayBuffer(cleanBuf, 0);
     mp4.appendBuffer(buf);
     mp4.flush();
 

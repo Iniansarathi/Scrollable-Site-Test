@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { parseMp4Header, type ParsedMp4Index } from '../lib/mp4Demuxer';
+import { findMoovLocation, parseMp4Header, type ParsedMp4Index } from '../lib/mp4Demuxer';
 
 export interface WebCodecsScrollState {
   isSupported: boolean;
@@ -18,14 +18,16 @@ export interface UseWebCodecsScrollOptions {
 }
 
 const INITIAL_HEADER_BYTES = 2_097_152; // 2 MB covers ftyp + moov + GOPs 0..2 in 1 round-trip
-const GLIDE_SPEED = 28; // Snappy damping (~150ms settle) for mouse-wheel flow without drift
+const MAX_COMPRESSED_CACHE_BYTES = 96 * 1024 * 1024; // Cap GOP byte cache so 882MB+ streams stay bounded
+const LARGE_STREAM_PREFETCH_THRESHOLD = 120 * 1024 * 1024; // Avoid eager full-file download on large 4K streams
+const GLIDE_SPEED = 34; // Snappy damping (~110ms settle) for tight scroll sync without stutter
 const GLIDE_EPSILON = 0.003;
 
 const PIXEL_LUMA_THRESHOLD = 4;
 
 function getMaxCachedFrames(): number {
   if (typeof window === 'undefined') return 48;
-  return window.innerWidth < 1024 ? 18 : 56; // Keep mobile GPU ImageBitmap footprint lightweight
+  return window.innerWidth < 640 ? 18 : 64; // 64 desktop frames hold ~2 full 30-frame 4K GOPs smoothly
 }
 
 function canvasHasVisiblePixels(canvas: HTMLCanvasElement): boolean {
@@ -63,6 +65,8 @@ function drawCoverFrame(
   const dh = vh * scale;
   const dx = (canvasWidth - dw) * 0.5;
   const dy = (canvasHeight - dh) * 0.5;
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(frame, dx, dy, dw, dh);
 }
 
@@ -192,7 +196,7 @@ export function useWebCodecsScroll({
 
     const resizeCanvas = () => {
       const rect = canvas.getBoundingClientRect();
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const dpr = Math.min(window.devicePixelRatio || 1, 3);
       const targetW = Math.max(1, Math.round(rect.width * dpr));
       const targetH = Math.max(1, Math.round(rect.height * dpr));
       if (canvas.width !== targetW || canvas.height !== targetH) {
@@ -221,7 +225,7 @@ export function useWebCodecsScroll({
           bestIdx = idx;
         }
       }
-      if (bestIdx !== -1 && (lastDrawnFrameIdxRef.current === -1 || bestDist <= 15)) {
+      if (bestIdx !== -1 && (lastDrawnFrameIdxRef.current === -1 || bestDist <= 4)) {
         const fallbackFrame = frameCache.get(bestIdx);
         if (fallbackFrame && lastDrawnFrameIdxRef.current !== bestIdx) {
           drawCoverFrame(ctx, fallbackFrame, canvas.width, canvas.height);
@@ -261,6 +265,33 @@ export function useWebCodecsScroll({
       return new Uint8Array(ab);
     };
 
+    let gopCompressedTotalBytes = 0;
+
+    const setGopCompressedBytes = (gopIdx: number, bytes: Uint8Array) => {
+      const existing = gopCompressedCache.get(gopIdx);
+      if (existing) {
+        gopCompressedTotalBytes -= existing.byteLength;
+      }
+      gopCompressedCache.set(gopIdx, bytes);
+      gopCompressedTotalBytes += bytes.byteLength;
+
+      if (gopCompressedTotalBytes > MAX_COMPRESSED_CACHE_BYTES && mp4Index) {
+        const anchorGop = mp4Index.frameToGop[clamp(desiredFrameIdxRef.current, 0, mp4Index.frameToGop.length - 1)] ?? 0;
+        const candidates = Array.from(gopCompressedCache.keys()).sort(
+          (a, b) => Math.abs(b - anchorGop) - Math.abs(a - anchorGop),
+        );
+        for (const evictGop of candidates) {
+          if (gopCompressedTotalBytes <= MAX_COMPRESSED_CACHE_BYTES) break;
+          if (evictGop === currentDecodeTargetGop || Math.abs(evictGop - anchorGop) <= 1) continue;
+          const b = gopCompressedCache.get(evictGop);
+          if (b) {
+            gopCompressedTotalBytes -= b.byteLength;
+            gopCompressedCache.delete(evictGop);
+          }
+        }
+      }
+    };
+
     const ensureGopBytes = async (gopIdx: number): Promise<Uint8Array> => {
       const cached = gopCompressedCache.get(gopIdx);
       if (cached) return cached;
@@ -272,7 +303,7 @@ export function useWebCodecsScroll({
       const gop = mp4Index.gops[gopIdx];
       const promise = fetchRangeBytes(gop.minByteOffset, gop.maxByteEnd - 1)
         .then((bytes) => {
-          gopCompressedCache.set(gopIdx, bytes);
+          setGopCompressedBytes(gopIdx, bytes);
           pendingGopByteFetches.delete(gopIdx);
           return bytes;
         })
@@ -474,7 +505,7 @@ export function useWebCodecsScroll({
               if (relEnd > buffer.byteLength) break;
 
               if (relStart >= 0 && !gopCompressedCache.has(gop.index)) {
-                gopCompressedCache.set(gop.index, buffer.slice(relStart, relEnd));
+                setGopCompressedBytes(gop.index, buffer.slice(relStart, relEnd));
               }
               nextGopIdx += 1;
 
@@ -535,7 +566,30 @@ export function useWebCodecsScroll({
         const headBuf = await headRes.arrayBuffer();
         if (cancelled) return;
 
-        const parsed = await parseMp4Header(headBuf);
+        const headBytes = new Uint8Array(headBuf);
+        let parsed: ParsedMp4Index;
+        try {
+          parsed = await parseMp4Header(headBuf);
+        } catch (initialParseErr) {
+          // Support non-faststart MP4s (e.g. raw 4K camera files with `moov` at EOF)
+          const moovLoc =
+            totalFileBytes > headBytes.byteLength
+              ? await findMoovLocation(headBytes, totalFileBytes, fetchRangeBytes)
+              : null;
+          if (!moovLoc) {
+            throw initialParseErr;
+          }
+          const moovBytes = await fetchRangeBytes(
+            moovLoc.moovOffset,
+            moovLoc.moovOffset + moovLoc.moovSize - 1,
+          );
+          if (cancelled) return;
+          const ftypBytes = headBytes.subarray(0, moovLoc.ftypEnd);
+          const combined = new Uint8Array(ftypBytes.byteLength + moovBytes.byteLength);
+          combined.set(ftypBytes, 0);
+          combined.set(moovBytes, ftypBytes.byteLength);
+          parsed = await parseMp4Header(combined.buffer);
+        }
         if (cancelled) return;
 
         const hwCheck = await VideoDecoder.isConfigSupported({
@@ -568,10 +622,9 @@ export function useWebCodecsScroll({
         canvas.dataset.videoWidth = String(parsed.codedWidth);
         canvas.dataset.videoHeight = String(parsed.codedHeight);
 
-        const headBytes = new Uint8Array(headBuf);
         for (const gop of parsed.gops) {
           if (gop.maxByteEnd <= headBytes.byteLength) {
-            gopCompressedCache.set(gop.index, headBytes.slice(gop.minByteOffset, gop.maxByteEnd));
+            setGopCompressedBytes(gop.index, headBytes.slice(gop.minByteOffset, gop.maxByteEnd));
           } else {
             break;
           }
@@ -630,6 +683,9 @@ export function useWebCodecsScroll({
                 const existing = frameCache.get(frameIdx);
                 if (existing) existing.close();
                 frameCache.set(frameIdx, bm);
+                if (readyRef.current && Math.abs(frameIdx - desiredFrameIdxRef.current) <= 2) {
+                  scheduleFrame();
+                }
               } catch {
                 // Handled by empty-frame verification gate if startup fails
               } finally {
@@ -700,14 +756,24 @@ export function useWebCodecsScroll({
         }));
 
         // Decode neighboring GOPs + stream remaining file bytes non-blocking in background
+        // (skip blind full-file download for large >120MB streams; fetch on-demand GOPs via Range instead)
         void runDecodeLoop();
-        if (headRes.status !== 200 && headBytes.byteLength < totalFileBytes) {
+        if (
+          headRes.status !== 200 &&
+          headBytes.byteLength < totalFileBytes &&
+          totalFileBytes <= LARGE_STREAM_PREFETCH_THRESHOLD
+        ) {
           void startBackgroundPrefetch(parsed, headBytes.byteLength);
         } else {
           setState((prev) => ({ ...prev, bufferedPercent: 100 }));
         }
       } catch (err) {
         if (cancelled || abortController.signal.aborted) return;
+        // If startup fails on external/CORS URL before initial frame, gracefully fall back to <video>
+        if (!readyRef.current && /^https?:\/\//i.test(videoUrl)) {
+          setState((prev) => ({ ...prev, isSupported: false, error: null }));
+          return;
+        }
         const message = err instanceof Error ? err.message : 'Failed to initialize video stream.';
         setState((prev) => ({ ...prev, error: message }));
       }

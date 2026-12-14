@@ -26,7 +26,8 @@ function formatTime(seconds: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${tenths}`;
 }
 
-const VIDEO_SRC = '/videos/DJI_0232-web.mp4';
+const BLOB_VIDEO_URL = import.meta.env.VITE_VIDEO_URL?.trim() || '';
+const VIDEO_SRC = BLOB_VIDEO_URL || '/videos/DJI_0232-web.mp4';
 
 interface StageCallbacks {
   scrollContainerRef: React.RefObject<HTMLDivElement | null>;
@@ -45,8 +46,9 @@ const MOBILE_VIDEO_SRC = '/videos/DJI_0232-mobile.mp4';
 
 function selectVideoUrl(): string {
   if (typeof window === 'undefined') return VIDEO_SRC;
-  const isCoarsePointer = window.matchMedia?.('(pointer: coarse)').matches ?? false;
-  return window.innerWidth < 1024 || isCoarsePointer ? MOBILE_VIDEO_SRC : VIDEO_SRC;
+  // Preserve full 4K source (Vercel Blob or local 4K web asset) on desktops, laptops
+  // (including touchscreen 2-in-1s), and tablets; only use mobile 1080p stream on phones (< 640px).
+  return window.innerWidth < 640 ? MOBILE_VIDEO_SRC : VIDEO_SRC;
 }
 
 function WebCodecsCanvasStage({

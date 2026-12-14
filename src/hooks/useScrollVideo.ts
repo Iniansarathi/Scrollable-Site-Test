@@ -18,8 +18,9 @@ export interface UseScrollVideoOptions {
 const SEEK_EPSILON = 0.006; // ~1/5 of a 29.97fps frame
 const GLIDE_EPSILON = 0.002; // Snap and sleep once within 2ms of target
 const GLIDE_SPEED = 20; // Responsive exponential damping (~150ms settle) to smooth mouse-wheel notches
-const DESKTOP_SEEK_WATCHDOG_MS = 45; // Matches ~12ms average seek latency on g=4 RAM Blob
-const MOBILE_SEEK_WATCHDOG_MS = 160; // Give mobile hardware decoders room to finish each seek
+const DESKTOP_SEEK_WATCHDOG_MS = 120; // Allow full GOP hardware seeks without cancelling mid-decode
+const MOBILE_SEEK_WATCHDOG_MS = 180; // Give mobile hardware decoders room to finish each seek
+const MAX_BLOB_PRELOAD_BYTES = 80 * 1024 * 1024; // Stream large >80MB 4K files directly via Range instead of RAM Blob
 const END_FRAME_OFFSET = 0.034; // Stay inside the final decoded frame PTS to prevent EOF black frame
 
 function isMobileOrCoarseDevice(): boolean {
@@ -350,6 +351,12 @@ export function useScrollVideo({
 
         const contentLengthHeader = res.headers.get('content-length');
         const totalBytes = contentLengthHeader ? parseInt(contentLengthHeader, 10) : 0;
+
+        if (totalBytes > MAX_BLOB_PRELOAD_BYTES) {
+          abortController.abort();
+          switchToDirectStream();
+          return;
+        }
 
         let blob: Blob;
         if (res.body && totalBytes > 0) {
