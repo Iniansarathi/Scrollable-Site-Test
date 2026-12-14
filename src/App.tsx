@@ -123,6 +123,7 @@ function VideoFallbackStage({
     <video
       ref={videoRef}
       data-testid="scroll-video"
+      crossOrigin="anonymous"
       muted
       playsInline
       preload="auto"

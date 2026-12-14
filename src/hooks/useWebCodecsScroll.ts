@@ -558,7 +558,22 @@ export function useWebCodecsScroll({
         if (contentRange) {
           const match = /\/(\d+)$/.exec(contentRange);
           if (match) totalFileBytes = parseInt(match[1], 10);
-        } else {
+        }
+        if (totalFileBytes <= 0 && headRes.status === 206) {
+          // Cross-origin hosts (e.g. Vercel Blob without Access-Control-Expose-Headers: Content-Range)
+          // omit Content-Range from JS headers(); HEAD exposes the full Content-Length.
+          try {
+            const headSizeRes = await fetch(videoUrl, {
+              method: 'HEAD',
+              signal: abortController.signal,
+            });
+            const fullLength = headSizeRes.headers.get('content-length');
+            if (fullLength) totalFileBytes = parseInt(fullLength, 10);
+          } catch {
+            // Fall back to response Content-Length below
+          }
+        }
+        if (totalFileBytes <= 0) {
           const cl = headRes.headers.get('content-length');
           if (cl) totalFileBytes = parseInt(cl, 10);
         }
@@ -720,9 +735,29 @@ export function useWebCodecsScroll({
           hardwareAcceleration: selectedHardwareAccel,
         });
 
-        // Decode only GOP 0 immediately so Frame 0 unlocks fast
+        // Decode Frame 0 immediately: if GOP 0 is already buffered in headBytes, decode all of GOP 0;
+        // otherwise decode just Frame 0 keyframe from headBytes for instant first paint, then decode GOP 0 in background.
         try {
-          await decodeSingleGop(0);
+          const s0 = parsed.samples[0];
+          if (!gopCompressedCache.has(0) && s0.isSync && s0.offset + s0.size <= headBytes.byteLength) {
+            currentDecodeTargetGop = 0;
+            decoder.decode(
+              new EncodedVideoChunk({
+                type: 'key',
+                timestamp: 0,
+                duration: 33_367,
+                data: headBytes.subarray(s0.offset, s0.offset + s0.size),
+              }),
+            );
+            await decoder.flush();
+            if (pendingBitmapTasks.length > 0) {
+              const tasks = pendingBitmapTasks;
+              pendingBitmapTasks = [];
+              await Promise.all(tasks);
+            }
+          } else {
+            await decodeSingleGop(0);
+          }
         } catch {
           if (!cancelled) {
             setState((prev) => ({ ...prev, isSupported: false, error: null }));
