@@ -41,12 +41,21 @@ interface StageCallbacks {
   onUnsupported: () => void;
 }
 
+const MOBILE_VIDEO_SRC = '/videos/DJI_0232-mobile.mp4';
+
+function selectVideoUrl(): string {
+  if (typeof window === 'undefined') return VIDEO_SRC;
+  const isCoarsePointer = window.matchMedia?.('(pointer: coarse)').matches ?? false;
+  return window.innerWidth < 1024 || isCoarsePointer ? MOBILE_VIDEO_SRC : VIDEO_SRC;
+}
+
 function WebCodecsCanvasStage({
   scrollContainerRef,
+  videoUrl,
   onFrameSync,
   onStatusChange,
   onUnsupported,
-}: StageCallbacks) {
+}: StageCallbacks & { videoUrl: string }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const {
     isSupported,
@@ -58,7 +67,7 @@ function WebCodecsCanvasStage({
   } = useWebCodecsScroll({
     scrollContainerRef,
     canvasRef,
-    videoUrl: VIDEO_SRC,
+    videoUrl,
     onFrameSync,
   });
 
@@ -91,15 +100,16 @@ function WebCodecsCanvasStage({
 
 function VideoFallbackStage({
   scrollContainerRef,
+  videoUrl,
   onFrameSync,
   onStatusChange,
-}: Omit<StageCallbacks, 'onUnsupported'>) {
+}: Omit<StageCallbacks, 'onUnsupported'> & { videoUrl: string }) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const { isMetadataReady, isVideoReady, bufferedPercent, error, retryLoad } =
     useScrollVideo({
       scrollContainerRef,
       videoRef,
-      videoUrl: VIDEO_SRC,
+      videoUrl,
       onFrameSync,
     });
 
@@ -133,6 +143,7 @@ export function App() {
   const timecodeRef = useRef<HTMLSpanElement | null>(null);
   const percentRef = useRef<HTMLSpanElement | null>(null);
 
+  const [videoUrl] = useState(() => selectVideoUrl());
   const [useFallbackVideo, setUseFallbackVideo] = useState(() => !isWebCodecsSupported());
   const [loadStatus, setLoadStatus] = useState({
     isMetadataReady: false,
@@ -238,12 +249,14 @@ export function App() {
           {useFallbackVideo ? (
             <VideoFallbackStage
               scrollContainerRef={scrollContainerRef}
+              videoUrl={videoUrl}
               onFrameSync={handleFrameSync}
               onStatusChange={setLoadStatus}
             />
           ) : (
             <WebCodecsCanvasStage
               scrollContainerRef={scrollContainerRef}
+              videoUrl={videoUrl}
               onFrameSync={handleFrameSync}
               onStatusChange={setLoadStatus}
               onUnsupported={handleUnsupported}

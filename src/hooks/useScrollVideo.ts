@@ -18,8 +18,23 @@ export interface UseScrollVideoOptions {
 const SEEK_EPSILON = 0.006; // ~1/5 of a 29.97fps frame
 const GLIDE_EPSILON = 0.002; // Snap and sleep once within 2ms of target
 const GLIDE_SPEED = 20; // Responsive exponential damping (~150ms settle) to smooth mouse-wheel notches
-const SEEK_WATCHDOG_MS = 45; // Matches 12ms average seek latency on g=4 RAM Blob
+const DESKTOP_SEEK_WATCHDOG_MS = 45; // Matches ~12ms average seek latency on g=4 RAM Blob
+const MOBILE_SEEK_WATCHDOG_MS = 160; // Give mobile hardware decoders room to finish each seek
 const END_FRAME_OFFSET = 0.034; // Stay inside the final decoded frame PTS to prevent EOF black frame
+
+function isMobileOrCoarseDevice(): boolean {
+  if (typeof window === 'undefined') return false;
+  const isCoarse = window.matchMedia?.('(pointer: coarse)').matches ?? false;
+  return window.innerWidth < 1024 || isCoarse;
+}
+
+function isAppleMobileBrowser(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return (
+    /iPad|iPhone|iPod/i.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+  );
+}
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
@@ -119,7 +134,10 @@ export function useScrollVideo({
           (renderedProgressRef.current >= 0.999 && diff > 0.004);
 
         if (diff > SEEK_EPSILON || atBoundary) {
-          if (!video.seeking || now - lastSeekAtRef.current > SEEK_WATCHDOG_MS) {
+          const watchdogMs = isMobileOrCoarseDevice()
+            ? MOBILE_SEEK_WATCHDOG_MS
+            : DESKTOP_SEEK_WATCHDOG_MS;
+          if (!video.seeking || now - lastSeekAtRef.current > watchdogMs) {
             lastSeekAtRef.current = now;
             try {
               video.currentTime = desired;
@@ -181,7 +199,20 @@ export function useScrollVideo({
 
     let cancelled = false;
     let objectUrl: string | null = null;
+    let usingDirectStream = false;
+    let primingPlayback = false;
     const abortController = new AbortController();
+
+    const switchToDirectStream = () => {
+      if (cancelled || usingDirectStream) return;
+      usingDirectStream = true;
+      if (objectUrl) {
+        URL.revokeObjectURL(objectUrl);
+        objectUrl = null;
+      }
+      video.src = videoUrl;
+      video.load();
+    };
 
     const syncInitialMetadata = () => {
       const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
@@ -248,11 +279,42 @@ export function useScrollVideo({
     };
 
     const handlePlayAttempt = () => {
-      video.pause();
+      if (!primingPlayback) {
+        video.pause();
+      }
+    };
+
+    const handleProgress = () => {
+      if (!usingDirectStream || !Number.isFinite(video.duration) || video.duration <= 0) return;
+      if (video.buffered.length > 0) {
+        const bufferedEnd = video.buffered.end(video.buffered.length - 1);
+        const pct = clamp(Math.round((bufferedEnd / video.duration) * 100), 1, 100);
+        setState((prev) => ({ ...prev, bufferedPercent: pct }));
+      }
+    };
+
+    const handleTouchPrime = () => {
+      if (cancelled || readyRef.current || primingPlayback) return;
+      primingPlayback = true;
+      video.muted = true;
+      void video
+        .play()
+        .then(() => {
+          video.pause();
+          primingPlayback = false;
+          markReadyIfPainted();
+        })
+        .catch(() => {
+          primingPlayback = false;
+        });
     };
 
     const handleError = () => {
       if (cancelled) return;
+      if (!usingDirectStream && objectUrl) {
+        switchToDirectStream();
+        return;
+      }
       const mediaErr = video.error;
       const msg = mediaErr
         ? `Unable to load video stream (code ${mediaErr.code}).`
@@ -263,13 +325,19 @@ export function useScrollVideo({
     video.addEventListener('loadedmetadata', handleLoadedMetadata);
     video.addEventListener('loadeddata', handleLoadedData);
     video.addEventListener('canplay', handleCanPlay);
+    video.addEventListener('progress', handleProgress);
     video.addEventListener('seeked', handleSeeked);
     video.addEventListener('play', handlePlayAttempt);
     video.addEventListener('error', handleError);
+    window.addEventListener('touchstart', handleTouchPrime, { passive: true, once: true });
 
-    // Preload the compact MP4 into an in-memory Blob URL so scroll-scrubbing runs
-    // purely from RAM (0ms network latency) with real byte-level progress.
+    // On Apple iOS browsers, AVPlayer frequently fails to scrub large Blob URLs cleanly;
+    // stream directly with HTTP Range requests there and reserve Blob RAM caching elsewhere.
     const preloadIntoMemory = async () => {
+      if (isAppleMobileBrowser()) {
+        switchToDirectStream();
+        return;
+      }
       try {
         const res = await fetch(videoUrl, { signal: abortController.signal });
         if (!res.ok) {
@@ -348,9 +416,11 @@ export function useScrollVideo({
       video.removeEventListener('loadedmetadata', handleLoadedMetadata);
       video.removeEventListener('loadeddata', handleLoadedData);
       video.removeEventListener('canplay', handleCanPlay);
+      video.removeEventListener('progress', handleProgress);
       video.removeEventListener('seeked', handleSeeked);
       video.removeEventListener('play', handlePlayAttempt);
       video.removeEventListener('error', handleError);
+      window.removeEventListener('touchstart', handleTouchPrime);
       window.removeEventListener('scroll', handleScroll);
       window.removeEventListener('resize', handleResize);
       if (rafIdRef.current !== null) {

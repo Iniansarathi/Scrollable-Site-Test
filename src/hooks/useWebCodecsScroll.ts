@@ -21,9 +21,27 @@ const INITIAL_HEADER_BYTES = 2_097_152; // 2 MB covers ftyp + moov + GOPs 0..2 i
 const GLIDE_SPEED = 28; // Snappy damping (~150ms settle) for mouse-wheel flow without drift
 const GLIDE_EPSILON = 0.003;
 
+const PIXEL_LUMA_THRESHOLD = 4;
+
 function getMaxCachedFrames(): number {
   if (typeof window === 'undefined') return 48;
-  return window.innerWidth < 1024 ? 28 : 56; // Bounded GPU ImageBitmap cache for 4K frames
+  return window.innerWidth < 1024 ? 18 : 56; // Keep mobile GPU ImageBitmap footprint lightweight
+}
+
+function canvasHasVisiblePixels(canvas: HTMLCanvasElement): boolean {
+  if (canvas.width <= 0 || canvas.height <= 0) return false;
+  const probe = document.createElement('canvas');
+  probe.width = 16;
+  probe.height = 16;
+  const pctx = probe.getContext('2d');
+  if (!pctx) return true;
+  pctx.drawImage(canvas, 0, 0, 16, 16);
+  const { data } = pctx.getImageData(0, 0, 16, 16);
+  let sum = 0;
+  for (let i = 0; i < data.length; i += 4) {
+    sum += data[i] + data[i + 1] + data[i + 2];
+  }
+  return sum / (16 * 16 * 3) >= PIXEL_LUMA_THRESHOLD;
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -150,6 +168,10 @@ export function useWebCodecsScroll({
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d', { alpha: false });
+    let selectedHardwareAccel: HardwareAcceleration = 'prefer-hardware';
+    let preferCanvasCopy = false;
+    let scratchCanvas: HTMLCanvasElement | null = null;
+    let scratchCtx: CanvasRenderingContext2D | null = null;
     if (!ctx) return;
 
     let cancelled = false;
@@ -276,7 +298,7 @@ export function useWebCodecsScroll({
           codedWidth: mp4Index.codedWidth,
           codedHeight: mp4Index.codedHeight,
           description: mp4Index.description,
-          hardwareAcceleration: 'prefer-hardware',
+          hardwareAcceleration: selectedHardwareAccel,
         });
       }
 
@@ -516,15 +538,28 @@ export function useWebCodecsScroll({
         const parsed = await parseMp4Header(headBuf);
         if (cancelled) return;
 
-        const supportCheck = await VideoDecoder.isConfigSupported({
+        const hwCheck = await VideoDecoder.isConfigSupported({
           codec: parsed.codec,
           codedWidth: parsed.codedWidth,
           codedHeight: parsed.codedHeight,
           description: parsed.description,
+          hardwareAcceleration: 'prefer-hardware',
         });
-        if (!supportCheck.supported) {
-          setState((prev) => ({ ...prev, isSupported: false }));
-          return;
+        if (hwCheck.supported) {
+          selectedHardwareAccel = 'prefer-hardware';
+        } else {
+          const fallbackCheck = await VideoDecoder.isConfigSupported({
+            codec: parsed.codec,
+            codedWidth: parsed.codedWidth,
+            codedHeight: parsed.codedHeight,
+            description: parsed.description,
+            hardwareAcceleration: 'no-preference',
+          });
+          if (!fallbackCheck.supported) {
+            setState((prev) => ({ ...prev, isSupported: false }));
+            return;
+          }
+          selectedHardwareAccel = 'no-preference';
         }
 
         mp4Index = parsed;
@@ -552,11 +587,42 @@ export function useWebCodecsScroll({
               : null,
         }));
 
+        const copyFrameViaCanvas = async (vf: VideoFrame): Promise<ImageBitmap> => {
+          const vw = vf.displayWidth || vf.codedWidth;
+          const vh = vf.displayHeight || vf.codedHeight;
+          if (!scratchCanvas) {
+            scratchCanvas = document.createElement('canvas');
+          }
+          if (scratchCanvas.width !== vw || scratchCanvas.height !== vh) {
+            scratchCanvas.width = vw;
+            scratchCanvas.height = vh;
+            scratchCtx = scratchCanvas.getContext('2d', { alpha: false });
+          }
+          if (!scratchCtx) {
+            throw new Error('Unable to create offscreen canvas for video frame snapshot.');
+          }
+          scratchCtx.drawImage(vf, 0, 0, vw, vh);
+          return createImageBitmap(scratchCanvas);
+        };
+
+        let decoderFailedOnStartup = false;
         decoder = new VideoDecoder({
           output: (vf: VideoFrame) => {
             const frameIdx = Math.round(vf.timestamp / 1000);
-            const task = createImageBitmap(vf)
-              .then((bm) => {
+            const task = (async () => {
+              try {
+                let bm: ImageBitmap;
+                if (preferCanvasCopy) {
+                  bm = await copyFrameViaCanvas(vf);
+                } else {
+                  try {
+                    bm = await createImageBitmap(vf);
+                  } catch {
+                    // Some mobile WebKit builds cannot convert VideoFrame directly via createImageBitmap
+                    preferCanvasCopy = true;
+                    bm = await copyFrameViaCanvas(vf);
+                  }
+                }
                 if (cancelled) {
                   bm.close();
                   return;
@@ -564,15 +630,25 @@ export function useWebCodecsScroll({
                 const existing = frameCache.get(frameIdx);
                 if (existing) existing.close();
                 frameCache.set(frameIdx, bm);
-              })
-              .catch(() => {
-                // Ignore bitmap conversion errors on abort
-              });
-            vf.close();
+              } catch {
+                // Handled by empty-frame verification gate if startup fails
+              } finally {
+                try {
+                  vf.close();
+                } catch {
+                  // Ignore already-closed VideoFrame
+                }
+              }
+            })();
             pendingBitmapTasks.push(task);
           },
           error: (err) => {
             if (cancelled) return;
+            if (!readyRef.current) {
+              decoderFailedOnStartup = true;
+              setState((prev) => ({ ...prev, isSupported: false, error: null }));
+              return;
+            }
             setState((prev) => ({
               ...prev,
               error: `Decoder error on GOP ${currentDecodeTargetGop}: ${err.message}`,
@@ -585,20 +661,34 @@ export function useWebCodecsScroll({
           codedWidth: parsed.codedWidth,
           codedHeight: parsed.codedHeight,
           description: parsed.description,
-          hardwareAcceleration: 'prefer-hardware',
+          hardwareAcceleration: selectedHardwareAccel,
         });
 
-        // Decode only GOP 0 immediately so Frame 0 unlocks in ~1s
-        await decodeSingleGop(0);
-        if (cancelled) return;
+        // Decode only GOP 0 immediately so Frame 0 unlocks fast
+        try {
+          await decodeSingleGop(0);
+        } catch {
+          if (!cancelled) {
+            setState((prev) => ({ ...prev, isSupported: false, error: null }));
+          }
+          return;
+        }
+        if (cancelled || decoderFailedOnStartup) return;
 
-        readyRef.current = true;
         const { progress, targetTime, frameIdx } = computeScrollTarget(parsed);
         renderedProgressRef.current = progress;
         renderedTimeRef.current = targetTime;
         canvas.dataset.currentTime = targetTime.toFixed(4);
         canvas.dataset.frameIndex = String(frameIdx);
         drawBestFrame(frameIdx);
+
+        // Verify a real non-black frame actually rendered before dismissing the loading curtain
+        if (frameCache.size === 0 || !canvasHasVisiblePixels(canvas)) {
+          setState((prev) => ({ ...prev, isSupported: false, error: null }));
+          return;
+        }
+
+        readyRef.current = true;
         scheduleFrame();
 
         setState((prev) => ({
